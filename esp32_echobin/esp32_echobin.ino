@@ -1,5 +1,5 @@
 /*
- * EchoBin - ESP32-S3 firmware
+ * EchoBin - ESP32-S3 firmware hi i am lissa
  *
  * What it does
  *   1. Reads the INMP441 I2S microphone (16 kHz, mono).
