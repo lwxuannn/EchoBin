@@ -20,15 +20,20 @@ Examples
 
 Install:  pip install numpy librosa joblib scikit-learn tensorflow tensorflow-hub
 (monitor, record and cmd only need numpy.)
-Allow Python through the firewall for incoming UDP on port 5005 if asked.
+Allow Python through the firewall for incoming UDP ports 5005 and 5007 if asked.
+For Telegram phone alerts, set ECHOBIN_TELEGRAM_BOT_TOKEN and
+ECHOBIN_TELEGRAM_CHAT_ID in the environment before running `live`.
 """
 import argparse
 import csv
+import os
 import queue
 import socket
 import struct
 import threading
 import time
+import urllib.parse
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -36,14 +41,74 @@ import numpy as np
 
 AUDIO_PORT = 5005
 CMD_PORT = 5006
+TELEMETRY_PORT = 5007
 SR = 16000
 BLOCK = 512
 
 MIN_THRESHOLD = 0.01    # same floor as the training cutter
 BG_MULTIPLIER = 8       # an impact must be this many times louder than the background
 CONF_MIN = 0.40         # below this confidence the item goes to the reject bin
-SORT_COOLDOWN = 3.0     # seconds to ignore the mic while the servos move
+SORT_COOLDOWN = 5.5     # chute, doors, 3 s drop, close, and return cycle
 LOG_FILE = "detections.csv"
+LEVEL_LOG_FILE = "bin_levels.csv"
+
+
+class TelemetryReceiver(threading.Thread):
+    """Receives bin level updates and full alerts from the ESP32."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", TELEMETRY_PORT))
+
+    def run(self):
+        new_file = not Path(LEVEL_LOG_FILE).exists()
+        with open(LEVEL_LOG_FILE, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if new_file:
+                writer.writerow(["time", "type", "bin", "percent", "distance_mm"])
+            while True:
+                data, _ = self.sock.recvfrom(512)
+                message = data.decode("ascii", errors="replace").strip()
+                parts = message.split()
+                if len(parts) != 4 or parts[0] not in ("LEVEL", "FULL"):
+                    print("ESP32 telemetry:", message)
+                    continue
+                kind, bin_name, percent, distance = parts
+                try:
+                    percent_value, distance_value = int(percent), int(distance)
+                except ValueError:
+                    print("Invalid ESP32 telemetry:", message)
+                    continue
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                writer.writerow([stamp, kind, bin_name, percent_value, distance_value])
+                f.flush()
+                print(f"{kind}: {bin_name} bin {percent_value}% ({distance_value} mm)")
+                if kind == "FULL":
+                    send_telegram_alert(bin_name, percent_value)
+
+
+def send_telegram_alert(bin_name, percent):
+    """Send an alert if both Telegram settings are supplied as environment variables."""
+    token = os.environ.get("ECHOBIN_TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("ECHOBIN_TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("Telegram not configured; set ECHOBIN_TELEGRAM_BOT_TOKEN and "
+              "ECHOBIN_TELEGRAM_CHAT_ID to enable phone alerts.")
+        return
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    body = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": f"EchoBin alert: the {bin_name} bin is {percent}% full.",
+    }).encode("utf-8")
+    try:
+        with urllib.request.urlopen(url, data=body, timeout=10) as response:
+            if response.status != 200:
+                print("Telegram alert request failed with HTTP", response.status)
+    except Exception:
+        # Do not print the request URL: it contains the bot token.
+        print("Could not send Telegram alert. Check laptop internet and bot settings.")
 
 
 # ----------------------------------------------------------------- receiving
@@ -247,6 +312,8 @@ def cmd_live(args):
         return seg[s:s + SR]
 
     rx = start_receiver()
+    telemetry = TelemetryReceiver()
+    telemetry.start()
     esp_ip = wait_for_esp(rx)
     if not args.dry_run:
         print("Ping ESP32:", send_cmd(esp_ip, "PING", wait_reply=True))
@@ -329,7 +396,7 @@ def main():
     l.set_defaults(func=cmd_live)
 
     c = sub.add_parser("cmd", help="send one command to the ESP32")
-    c.add_argument("text", help='e.g. "SERVO 90 90", "SORT glass", TEST, HOME, PING')
+    c.add_argument("text", help='e.g. "SERVOS 90 90 90", "SORT glass", TEST, HOME, PING, LEVELS')
     c.set_defaults(func=cmd_cmd)
 
     args = p.parse_args()
