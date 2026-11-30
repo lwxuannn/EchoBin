@@ -13,13 +13,15 @@ Receives the microphone audio streamed by the ESP32 (UDP port 5005) and can:
 Examples
   python echobin_host.py monitor
   python echobin_host.py record --label glass --item bottle1
-  python echobin_host.py cmd "SERVO 30 30"
+  python echobin_host.py cmd "SERVOS 45 135 90"
   python echobin_host.py cmd TEST
   python echobin_host.py live --dry-run        (classify only, servos stay still)
   python echobin_host.py live                  (classify and sort)
 
-Install:  pip install numpy librosa joblib scikit-learn tensorflow tensorflow-hub
+Install:  pip install numpy librosa joblib scikit-learn==1.6.1 tensorflow tensorflow-hub
 (monitor, record and cmd only need numpy.)
+The bundled model was serialized with scikit-learn 1.6.1; use that version
+for `live` to avoid scikit-learn model compatibility warnings.
 Allow Python through the firewall for incoming UDP ports 5005 and 5007 if asked.
 For Telegram phone alerts, set ECHOBIN_TELEGRAM_BOT_TOKEN and
 ECHOBIN_TELEGRAM_CHAT_ID in the environment before running `live`.

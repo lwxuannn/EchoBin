@@ -136,6 +136,8 @@ i2s_chan_handle_t rxChan = nullptr;
 uint32_t packetSeq = 0;
 int32_t i2sBuf[SAMPLES_PER_PACKET];
 uint8_t audioPacket[4 + SAMPLES_PER_PACKET * 2];
+int16_t pendingPcm[SAMPLES_PER_PACKET];
+size_t pendingPcmSamples = 0;
 
 enum SortState : uint8_t {
   IDLE,
@@ -198,21 +200,33 @@ void sendAudio() {
       hostIp == IPAddress(0, 0, 0, 0)) return;
 
   size_t bytesRead = 0;
-  const esp_err_t err = i2s_channel_read(rxChan, i2sBuf, sizeof(i2sBuf), &bytesRead, 0);
-  if (err != ESP_OK || bytesRead < sizeof(int32_t)) return;
+  // One 512-sample packet takes about 32 ms at 16 kHz. Allow a little time for
+  // the DMA buffers to fill, but preserve any partial data returned on timeout.
+  const esp_err_t err = i2s_channel_read(rxChan, i2sBuf, sizeof(i2sBuf), &bytesRead, 100);
+  if (bytesRead < sizeof(int32_t)) {
+    if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+      Serial.printf("I2S read error: %s\n", esp_err_to_name(err));
+    }
+    return;
+  }
 
-  const size_t n = min(bytesRead / sizeof(int32_t), SAMPLES_PER_PACKET);
-  for (size_t i = 0; i < n; ++i) {
+  const size_t samplesRead = min(bytesRead / sizeof(int32_t), SAMPLES_PER_PACKET);
+  for (size_t i = 0; i < samplesRead; ++i) {
     int32_t sample = (i2sBuf[i] >> 16) * MIC_GAIN;
     sample = constrain(sample, -32768, 32767);
-    const int16_t pcm = (int16_t)sample;
-    memcpy(audioPacket + 4 + i * sizeof(pcm), &pcm, sizeof(pcm));
+    pendingPcm[pendingPcmSamples++] = (int16_t)sample;
+
+    // Keep every UDP audio packet at the 512-sample size expected by the host.
+    if (pendingPcmSamples == SAMPLES_PER_PACKET) {
+      memcpy(audioPacket, &packetSeq, sizeof(packetSeq));
+      memcpy(audioPacket + sizeof(packetSeq), pendingPcm, sizeof(pendingPcm));
+      udp.beginPacket(hostIp, AUDIO_PORT);
+      udp.write(audioPacket, sizeof(audioPacket));
+      udp.endPacket();
+      ++packetSeq;
+      pendingPcmSamples = 0;
+    }
   }
-  memcpy(audioPacket, &packetSeq, sizeof(packetSeq));
-  udp.beginPacket(hostIp, AUDIO_PORT);
-  udp.write(audioPacket, 4 + n * sizeof(int16_t));
-  udp.endPacket();
-  ++packetSeq;
 }
 
 void beginI2S() {
