@@ -8,8 +8,12 @@ Run from the repo root (the folder that holds detections.csv and bin_levels.csv)
     streamlit run dashboard/app.py
 
 Optional: ECHOBIN_DATA_DIR=<folder> to read the CSVs and keep echobin.db elsewhere.
+
+Look: light, spacious and minimal. The colours and light mode come from
+.streamlit/config.toml, which this script creates on first run if it is missing.
 """
 import hmac
+import html
 import os
 import time
 from datetime import datetime
@@ -38,14 +42,164 @@ PERIODS = {
     "All time": (None, "1D"),
 }
 
+# ------------------------------------------------------------------- look
+# Design tokens follow DESIGN.md (Apple style): one blue accent, parchment and white
+# surfaces, a near-black hero tile, 18px hairline cards without shadows, pill buttons.
+ACCENT = "#0066cc"          # Action Blue: the only interactive colour
+INK = "#1d1d1f"
+MUTED = "#7a7a7a"
+HAIRLINE = "#e0e0e0"
+SORTED_COLOR, REJECTED_COLOR = ACCENT, MUTED
+# Chart series need to be told apart, so these are data colours, not brand colours.
+BIN_COLORS = {"glass": ACCENT, "metal": MUTED, "plastic": "#e8a317",
+              "paper": "#a0785a", "reject": INK}
+# Bin status keeps red / amber / green on purpose: a full bin must stand out.
+STATE_BAR = {"ok": "#30a46c", "warn": "#e8a317", "full": "#d64545",
+             "stale": "#aeaeb2", "none": "#d1d1d6"}
+STATE_TEXT = {"ok": "#1d7a50", "warn": "#a86a00", "full": "#c0392b",
+              "stale": "#6e6e73", "none": "#6e6e73"}
+
+THEME_VERSION = 2
+THEME_TOML = """# echobin-theme v2 (created by dashboard/app.py; delete this line to keep your own edits)
+[theme]
+base = "light"
+primaryColor = "#0066cc"
+backgroundColor = "#f5f5f7"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1d1d1f"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+"""
+# The first version of the theme file, written without a version line.
+THEME_TOML_V1 = """[theme]
+base = "light"
+primaryColor = "#1f9d6b"
+backgroundColor = "#f4f5f7"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1d1d1f"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+"""
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&display=swap');
+
+html, body, .stApp, .stApp button, .stApp input, .stApp textarea, .stMarkdown,
+[data-testid="stMetric"] {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", Inter,
+               system-ui, "Segoe UI", sans-serif;
+}
+.block-container { max-width: 1320px; padding-top: 2rem; padding-bottom: 5rem; }
+footer, #MainMenu { visibility: hidden; }
+
+/* type scale */
+[data-testid="stMarkdownContainer"] p { font-size: 17px; line-height: 1.47; letter-spacing: -0.374px; }
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {
+  font-size: 14px !important; line-height: 1.43; letter-spacing: -0.224px; color: #7a7a7a; }
+h2, h3 { font-size: 21px !important; font-weight: 600 !important; line-height: 1.19 !important;
+         letter-spacing: 0.231px !important; }
+button[data-baseweb="tab"] { font-size: 17px; font-weight: 400; letter-spacing: -0.374px; }
+
+/* dark hero tile */
+.hero { background: #272729; color: #ffffff; border-radius: 18px; padding: 44px 40px; margin-bottom: 24px; }
+.hero-title { font-size: 56px; font-weight: 600; line-height: 1.07; letter-spacing: -0.28px; }
+.hero-sub { font-size: 24px; font-weight: 300; line-height: 1.5; color: #cccccc; margin-top: 6px; }
+@media (max-width: 640px) {
+  .hero { padding: 28px 24px; }
+  .hero-title { font-size: 34px; }
+  .hero-sub { font-size: 17px; }
+}
+
+/* utility cards: white, 18px radius, hairline, no shadow */
+[data-testid="stMetric"], .bin-card {
+  background: #ffffff; border: 1px solid #e0e0e0; border-radius: 18px; padding: 24px;
+}
+[data-testid="stVerticalBlockBorderWrapper"] {
+  background: #ffffff; border-color: #e0e0e0 !important; border-radius: 18px;
+}
+[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p {
+  font-size: 14px; color: #7a7a7a; letter-spacing: -0.224px; }
+[data-testid="stMetricValue"] { font-size: 40px; font-weight: 600; line-height: 1.1; letter-spacing: -0.28px; }
+
+/* buttons: blue pill for the main action, ghost pill for the rest */
+.stButton > button, .stDownloadButton > button, [data-testid="stFormSubmitButton"] > button {
+  border-radius: 9999px; padding: 11px 22px; font-size: 17px; font-weight: 400;
+  letter-spacing: -0.374px; background: transparent; color: #0066cc; border: 1px solid #0066cc;
+}
+[data-testid="stFormSubmitButton"] > button { background: #0066cc; color: #ffffff; }
+.stButton > button:active, .stDownloadButton > button:active,
+[data-testid="stFormSubmitButton"] > button:active { transform: scale(0.95); }
+
+/* bin cards */
+.bin-name { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 600;
+            letter-spacing: -0.374px; color: #1d1d1f; }
+.bin-name .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.bin-pct { font-size: 40px; font-weight: 600; line-height: 1.1; letter-spacing: -0.28px;
+           margin: 14px 0 16px 0; color: #1d1d1f; }
+.bin-pct .unit { font-size: 21px; font-weight: 400; color: #7a7a7a; margin-left: 2px; }
+.bar { height: 6px; border-radius: 9999px; background: #f0f0f0; overflow: hidden; }
+.bar .fill { height: 100%; border-radius: 9999px; }
+.bin-status { margin-top: 14px; font-size: 14px; font-weight: 600; letter-spacing: -0.224px; }
+.bin-meta { margin-top: 4px; color: #7a7a7a; font-size: 12px; letter-spacing: -0.12px; }
+</style>
+"""
+
+
+def install_theme():
+    """Make sure .streamlit/config.toml (next to where Streamlit was started) holds the
+    EchoBin theme. Creates it if missing and upgrades the file an older version of this
+    script wrote. A config file you edited yourself is never touched.
+    Returns "created", "updated" or None."""
+    cfg = Path.cwd() / ".streamlit" / "config.toml"
+    try:
+        if cfg.exists():
+            text = cfg.read_text(encoding="utf-8")
+            first = text.splitlines()[0] if text.strip() else ""
+            ours_old = text.strip() == THEME_TOML_V1.strip()
+            if first.startswith("# echobin-theme v"):
+                try:
+                    ours_old = int(first.split(" v")[1].split()[0]) < THEME_VERSION
+                except ValueError:
+                    ours_old = False
+            if not ours_old:
+                return None
+            cfg.write_text(THEME_TOML, encoding="utf-8")
+            return "updated"
+        cfg.parent.mkdir(exist_ok=True)
+        cfg.write_text(THEME_TOML, encoding="utf-8")
+        return "created"
+    except OSError:
+        return None
+
+
+THEME_CHANGE = install_theme()              # before the first Streamlit call below
+
 st.set_page_config(page_title="EchoBin Admin", page_icon="♻️", layout="wide")
+st.markdown(CSS, unsafe_allow_html=True)
+
+
+def hero(subtitle):
+    st.markdown(f'<div class="hero"><div class="hero-title">EchoBin</div>'
+                f'<div class="hero-sub">{html.escape(subtitle)}</div></div>',
+                unsafe_allow_html=True)
 
 
 # -------------------------------------------------------------------- login
 def require_login():
     password = os.environ.get("ECHOBIN_ADMIN_PASSWORD")
     if not password:
-        st.title("EchoBin admin")
+        hero("Admin dashboard")
         st.error("No admin password is set, so the dashboard is locked.")
         st.code("set ECHOBIN_ADMIN_PASSWORD=choose-a-password      (Windows)\n"
                 "export ECHOBIN_ADMIN_PASSWORD=choose-a-password   (Mac / Linux)")
@@ -53,7 +207,7 @@ def require_login():
         st.stop()
     if st.session_state.get("signed_in"):
         return
-    st.title("EchoBin admin")
+    hero("Admin sign in")
     with st.form("login"):
         entered = st.text_input("Admin password", type="password")
         go = st.form_submit_button("Sign in")
@@ -90,19 +244,40 @@ def human_age(seconds):
     return f"{seconds // 86400} days ago"
 
 
-def bin_status(info):
-    """(label, percent or None) for one bin's latest reading."""
+def bin_state(info):
+    """(state, label, percent). state: none, stale, full, warn or ok."""
     if info is None:
-        return "No data yet (sensor offline or not calibrated)", None
+        return "none", "No data yet. Sensor offline or not calibrated.", None
     age = seconds_ago(info["ts"])
-    if age > STALE_SECONDS:
-        return f"Sensor silent, last reading {human_age(age)}", info["percent"]
     p = info["percent"]
+    if age > STALE_SECONDS:
+        return "stale", f"Sensor silent, last reading {human_age(age)}", p
     if p >= FULL_PERCENT:
-        return "🔴 Full: empty it", p
+        return "full", "Full: empty it", p
     if p >= WARN_PERCENT:
-        return "🟡 Filling up", p
-    return "🟢 OK", p
+        return "warn", "Filling up", p
+    return "ok", "OK", p
+
+
+def bin_card(name, info):
+    """One bin as a small card (HTML on a single line so Markdown leaves it alone)."""
+    state, label, percent = bin_state(info)
+    width = 0 if percent is None else max(0, min(100, int(percent)))
+    number = "–" if percent is None else f"{int(percent)}"
+    unit = "" if percent is None else '<span class="unit">%</span>'
+    meta = "" if info is None else (
+        f"{info['distance_mm']} mm to contents · updated {human_age(seconds_ago(info['ts']))}")
+    dot = BIN_COLORS.get(name, "#8e8e93")
+    return (
+        '<div class="bin-card">'
+        f'<div class="bin-name"><span class="dot" style="background:{dot}"></span>'
+        f'{html.escape(name.title())}</div>'
+        f'<div class="bin-pct">{number}{unit}</div>'
+        f'<div class="bar"><div class="fill" style="width:{width}%;background:{STATE_BAR[state]}"></div></div>'
+        f'<div class="bin-status" style="color:{STATE_TEXT[state]}">{html.escape(label)}</div>'
+        f'<div class="bin-meta">{html.escape(meta)}</div>'
+        '</div>'
+    )
 
 
 # --------------------------------------------------------------------- page
@@ -112,7 +287,7 @@ conn = db.connect(DB_PATH)
 new_det, new_lvl = db.sync(conn, DETECTIONS_CSV, LEVELS_CSV)
 
 with st.sidebar:
-    st.header("EchoBin admin")
+    st.header("EchoBin")
     period_name = st.selectbox("Period", list(PERIODS), index=1)
     hours, bucket = PERIODS[period_name]
     start = db.since(hours)
@@ -126,7 +301,11 @@ with st.sidebar:
         st.session_state["signed_in"] = False
         st.rerun()
 
-st.title("EchoBin admin dashboard")
+hero("Admin dashboard · Listen to your waste.")
+
+if THEME_CHANGE:
+    st.info(f"The EchoBin theme file was {THEME_CHANGE}. If the page does not look right, stop "
+            "the dashboard (Ctrl+C in the terminal) and start it again.")
 
 levels_now = db.latest_levels(conn)
 for name in db.BIN_ORDER:
@@ -165,74 +344,73 @@ with tab_overview:
         st.caption(f"Based on {s['reviewed']} reviewed drops. The model's top guess was right "
                    f"{pct(s['guess_rate'])} of the time (before the reject rule).")
 
+    tl = db.timeline(conn, start, bucket)
     left, right = st.columns(2)
     with left:
-        st.subheader("Drops over time")
-        tl = db.timeline(conn, start, bucket)
-        if tl.empty:
-            st.caption("No drops in this period.")
-        else:
-            st.bar_chart(tl, color=["#2e7d32", "#c62828"])      # Sorted green, Rejected red
+        with st.container(border=True):
+            st.subheader("Drops over time")
+            if tl.empty:
+                st.caption("No drops in this period.")
+            else:
+                st.bar_chart(tl, color=[SORTED_COLOR, REJECTED_COLOR])   # Sorted, Rejected
     with right:
-        st.subheader("Success rate over time")
-        if tl.empty:
-            st.caption("No drops in this period.")
-        else:
-            rate = (tl["Sorted"] / (tl["Sorted"] + tl["Rejected"]) * 100).rename("Success rate (%)")
-            st.line_chart(rate)
+        with st.container(border=True):
+            st.subheader("Success rate over time")
+            if tl.empty:
+                st.caption("No drops in this period.")
+            else:
+                rate = (tl["Sorted"] / (tl["Sorted"] + tl["Rejected"]) * 100).rename("Success rate (%)")
+                st.line_chart(rate, color=ACCENT)
 
     left, right = st.columns(2)
     with left:
-        st.subheader("Where the items went")
-        counts = db.counts_by_bin(conn, start)
-        if counts.sum() == 0:
-            st.caption("No drops in this period.")
-        else:
-            st.bar_chart(counts.rename("Items"))
+        with st.container(border=True):
+            st.subheader("Where the items went")
+            counts = db.counts_by_bin(conn, start)
+            if counts.sum() == 0:
+                st.caption("No drops in this period.")
+            else:
+                st.bar_chart(counts.rename("Items"), color=ACCENT)
     with right:
-        st.subheader("Model confidence")
-        hist = db.confidence_histogram(conn, start)
-        if hist.sum() == 0:
-            st.caption("No drops in this period.")
-        else:
-            st.bar_chart(hist.rename("Drops"))
-            st.caption("Drops under the CONF_MIN threshold (default 40%) become rejects. "
-                       "Lots of rejects just above that line suggest the threshold is too strict; "
-                       "lots of wrong sorts at high confidence suggest the model needs more data.")
+        with st.container(border=True):
+            st.subheader("Model confidence")
+            hist = db.confidence_histogram(conn, start)
+            if hist.sum() == 0:
+                st.caption("No drops in this period.")
+            else:
+                st.bar_chart(hist.rename("Drops"), color=ACCENT)
+                st.caption("Drops under the CONF_MIN threshold (default 40%) become rejects. "
+                           "Lots of rejects just above that line suggest the threshold is too "
+                           "strict; lots of wrong sorts at high confidence suggest the model "
+                           "needs more data.")
 
 # -------------------------------------------------------------------- bins
 with tab_bins:
     st.subheader("Current fullness")
     cols = st.columns(len(db.BIN_ORDER))
     for col, name in zip(cols, db.BIN_ORDER):
-        info = levels_now.get(name)
-        label, percent = bin_status(info)
-        with col:
-            st.markdown(f"**{name.title()}**")
-            st.metric("Fullness", "—" if percent is None else f"{percent}%")
-            st.progress(0 if percent is None else max(0, min(100, int(percent))))
-            st.caption(label)
-            if info:
-                st.caption(f"{info['distance_mm']} mm to contents · "
-                           f"updated {human_age(seconds_ago(info['ts']))}")
+        col.markdown(bin_card(name, levels_now.get(name)), unsafe_allow_html=True)
     st.caption("A bin only appears once its distance sensor has been calibrated "
                "(CAL EMPTY and CAL FULL commands). Left to right as built.")
 
-    st.subheader("Fullness history")
-    hist_levels = db.level_history(conn, start, bucket)
-    if hist_levels.empty:
-        st.caption("No level readings in this period.")
-    else:
-        st.line_chart(hist_levels)
-        st.caption("A drop back to near 0% means somebody emptied that bin.")
+    with st.container(border=True):
+        st.subheader("Fullness history")
+        hist_levels = db.level_history(conn, start, bucket)
+        if hist_levels.empty:
+            st.caption("No level readings in this period.")
+        else:
+            st.line_chart(hist_levels,
+                          color=[BIN_COLORS.get(c, "#8e8e93") for c in hist_levels.columns])
+            st.caption("A drop back to near 0% means somebody emptied that bin.")
 
-    st.subheader("Full-bin alerts")
-    alerts = db.full_alerts(conn, 20)
-    if alerts.empty:
-        st.caption("No bin has reached 80% yet.")
-    else:
-        alerts = alerts.rename(columns={"ts": "Time", "bin": "Bin", "percent": "Fullness (%)"})
-        st.dataframe(alerts, hide_index=True)
+    with st.container(border=True):
+        st.subheader("Full-bin alerts")
+        alerts = db.full_alerts(conn, 20)
+        if alerts.empty:
+            st.caption("No bin has reached 80% yet.")
+        else:
+            alerts = alerts.rename(columns={"ts": "Time", "bin": "Bin", "percent": "Fullness (%)"})
+            st.dataframe(alerts, hide_index=True)
 
 # ------------------------------------------------------------------ review
 with tab_review:
