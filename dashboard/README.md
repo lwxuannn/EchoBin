@@ -1,6 +1,6 @@
 # EchoBin admin dashboard
 
-For the admin only (not for residents). Shows how well the sorter is doing and how full each bin is.
+For the admin only (not for users). Shows how well the sorter is doing and how full each bin is.
 
 ## What it shows
 
