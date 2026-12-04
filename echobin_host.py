@@ -23,8 +23,9 @@ Install:  pip install numpy librosa joblib scikit-learn==1.6.1 tensorflow tensor
 The bundled model was serialized with scikit-learn 1.6.1; use that version
 for `live` to avoid scikit-learn model compatibility warnings.
 Allow Python through the firewall for incoming UDP ports 5005 and 5007 if asked.
-For Telegram phone alerts, set ECHOBIN_TELEGRAM_BOT_TOKEN and
-ECHOBIN_TELEGRAM_CHAT_ID in the environment before running `live`.
+For Telegram alerts to the workers (full, reminder, emptied, and /status), set
+ECHOBIN_TELEGRAM_BOT_TOKEN and ECHOBIN_TELEGRAM_CHAT_ID before running `live`.
+Setup steps are at the top of echobin_telegram.py, which must sit next to this file.
 """
 import argparse
 import csv
@@ -40,6 +41,8 @@ import wave
 from pathlib import Path
 
 import numpy as np
+
+from echobin_telegram import WorkerNotifier
 
 AUDIO_PORT = 5005
 CMD_PORT = 5006
@@ -63,6 +66,8 @@ class TelemetryReceiver(threading.Thread):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("0.0.0.0", TELEMETRY_PORT))
+        self.notifier = WorkerNotifier.from_env()   # Telegram alerts for the workers
+        self.notifier.start()
 
     def run(self):
         new_file = not Path(LEVEL_LOG_FILE).exists()
@@ -87,30 +92,7 @@ class TelemetryReceiver(threading.Thread):
                 writer.writerow([stamp, kind, bin_name, percent_value, distance_value])
                 f.flush()
                 print(f"{kind}: {bin_name} bin {percent_value}% ({distance_value} mm)")
-                if kind == "FULL":
-                    send_telegram_alert(bin_name, percent_value)
-
-
-def send_telegram_alert(bin_name, percent):
-    """Send an alert if both Telegram settings are supplied as environment variables."""
-    token = os.environ.get("ECHOBIN_TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("ECHOBIN_TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        print("Telegram not configured; set ECHOBIN_TELEGRAM_BOT_TOKEN and "
-              "ECHOBIN_TELEGRAM_CHAT_ID to enable phone alerts.")
-        return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    body = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": f"EchoBin alert: the {bin_name} bin is {percent}% full.",
-    }).encode("utf-8")
-    try:
-        with urllib.request.urlopen(url, data=body, timeout=10) as response:
-            if response.status != 200:
-                print("Telegram alert request failed with HTTP", response.status)
-    except Exception:
-        # Do not print the request URL: it contains the bot token.
-        print("Could not send Telegram alert. Check laptop internet and bot settings.")
+                self.notifier.update(bin_name, percent_value)   # full / reminder / emptied
 
 
 # ----------------------------------------------------------------- receiving

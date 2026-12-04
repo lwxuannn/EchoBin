@@ -1,0 +1,278 @@
+"""
+EchoBin Telegram bot: tells the workers when a bin must be emptied.
+
+It runs inside `python echobin_host.py live` (see the two small changes in echobin_host.py).
+Python standard library only, nothing to install.
+
+What the workers get in their Telegram group:
+    FULL      a bin reached 80%: "please empty it"
+    REMINDER  the bin is still full after REMIND_MINUTES (default 30), repeated until emptied
+    EMPTIED   the bin dropped below 30%: "thank you"
+and anyone in the group can type /status to see how full every bin is right now.
+
+Setup (once):
+    1. Telegram -> chat with @BotFather -> /newbot -> copy the token.
+    2. Make a group with the workers, add your bot to it, send any message in the group.
+    3. In the terminal:   set ECHOBIN_TELEGRAM_BOT_TOKEN=<token>
+                          python echobin_telegram.py find-chat      (prints the group's chat id)
+                          set ECHOBIN_TELEGRAM_CHAT_ID=<that id>    (a group id starts with -)
+                          python echobin_telegram.py test           (a test message should arrive)
+    Optional: set ECHOBIN_LOCATION=Block A, ground floor bin room
+              set ECHOBIN_REMIND_MINUTES=30
+
+Never write the token in the code or upload it to GitHub.
+"""
+import csv
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+API_BASE = "https://api.telegram.org"
+FULL_PERCENT = 80          # same as FULL_ALERT_PERCENT in the firmware
+EMPTIED_PERCENT = 30       # below this a full bin counts as emptied (gap avoids flip-flopping)
+STALE_SECONDS = 180        # a bin with no reading for this long is shown as "no data"
+BIN_ORDER = ["glass", "metal", "plastic", "paper", "reject"]
+ALERT_LOG = "telegram_alerts.csv"
+
+
+class WorkerNotifier:
+    def __init__(self, token=None, chat_id=None, location="", remind_minutes=30,
+                 log_file=ALERT_LOG, api_base=API_BASE, clock=time.time):
+        self.token = token
+        self.chat_id = str(chat_id) if chat_id else None
+        self.location = location
+        self.remind_seconds = max(1, float(remind_minutes)) * 60
+        self.log_file = log_file
+        self.api_base = api_base
+        self.clock = clock
+        self.state = {}                    # bin -> {"full_since", "last_sent", "reminders"}
+        self.levels = {}                   # bin -> (percent, time of reading)
+        self._lock = threading.Lock()
+        self._outbox = queue.Queue()
+        self._offset = None
+        self._started = False
+
+    # ------------------------------------------------------------ setup
+    @staticmethod
+    def _clean(value):
+        """Remove spaces, quotes and < > that people often paste around a setting."""
+        value = (value or "").strip().strip("\"'<>").strip()
+        return value or None
+
+    @classmethod
+    def from_env(cls):
+        token = cls._clean(os.environ.get("ECHOBIN_TELEGRAM_BOT_TOKEN"))
+        if token and token.lower().startswith("bot") and ":" in token:
+            token = token[3:]                      # the "bot" belongs in the URL, not the token
+        return cls(
+            token=token,
+            chat_id=cls._clean(os.environ.get("ECHOBIN_TELEGRAM_CHAT_ID")),
+            location=os.environ.get("ECHOBIN_LOCATION", ""),
+            remind_minutes=os.environ.get("ECHOBIN_REMIND_MINUTES", "30") or "30",
+        )
+
+    @property
+    def enabled(self):
+        return bool(self.token and self.chat_id)
+
+    def start(self):
+        """Start the sender and the /status listener as background threads."""
+        if not self.enabled:
+            print("Telegram not configured; set ECHOBIN_TELEGRAM_BOT_TOKEN and "
+                  "ECHOBIN_TELEGRAM_CHAT_ID to notify the workers.")
+            return
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self._sender_loop, daemon=True).start()
+        threading.Thread(target=self._listen_loop, daemon=True).start()
+        print("Telegram worker alerts on. Bins at or above "
+              f"{FULL_PERCENT}% notify the group; /status works in the group.")
+
+    # ------------------------------------------------- called by the host
+    def update(self, bin_name, percent):
+        """Feed every LEVEL / FULL reading here. Decides when to send a message."""
+        now = self.clock()
+        with self._lock:
+            self.levels[bin_name] = (percent, now)
+            st = self.state.get(bin_name)
+            if percent >= FULL_PERCENT:
+                if st is None:
+                    self.state[bin_name] = {"full_since": now, "last_sent": now, "reminders": 0}
+                    self._queue("FULL", bin_name, percent, self._full_text(bin_name, percent))
+                elif now - st["last_sent"] >= self.remind_seconds:
+                    st["last_sent"] = now
+                    st["reminders"] += 1
+                    minutes = int((now - st["full_since"]) // 60)
+                    self._queue("REMINDER", bin_name, percent,
+                                self._reminder_text(bin_name, percent, minutes))
+            elif st is not None and percent <= EMPTIED_PERCENT:
+                del self.state[bin_name]
+                self._queue("EMPTIED", bin_name, percent,
+                            f"✅ EchoBin: the {bin_name.upper()} bin was emptied "
+                            f"(now {percent}%). Thank you!")
+
+    # ------------------------------------------------------ message text
+    def _where(self):
+        return f"\nLocation: {self.location}" if self.location else ""
+
+    def _full_text(self, bin_name, percent):
+        if bin_name == "reject":
+            return (f"🔴 EchoBin: the REJECT bin is {percent}% full.\n"
+                    "Please empty it and check the items by hand: the sorter was not sure "
+                    f"what they were.{self._where()}")
+        return (f"🔴 EchoBin: the {bin_name.upper()} bin is {percent}% full.\n"
+                f"Please empty it.{self._where()}")
+
+    def _reminder_text(self, bin_name, percent, minutes):
+        since = f" after {minutes} min" if minutes >= 1 else ""
+        return (f"⏰ Reminder: the {bin_name.upper()} bin is still full ({percent}%)"
+                f"{since}. Please empty it.{self._where()}")
+
+    def status_text(self):
+        now = self.clock()
+        lines = ["EchoBin bins right now:"]
+        with self._lock:
+            for name in BIN_ORDER:
+                reading = self.levels.get(name)
+                if reading is None or now - reading[1] > STALE_SECONDS:
+                    lines.append(f"⚪ {name.title()}: no data")
+                    continue
+                p = reading[0]
+                mark = "🔴" if p >= FULL_PERCENT else ("🟡" if p >= 60 else "🟢")
+                lines.append(f"{mark} {name.title()}: {p}%")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------ sending
+    def _queue(self, kind, bin_name, percent, text):
+        self._outbox.put((kind, bin_name, percent, text))
+
+    def flush(self):
+        """Send everything waiting, in this thread. Used by the tests."""
+        while True:
+            try:
+                item = self._outbox.get_nowait()
+            except queue.Empty:
+                return
+            self._deliver(*item)
+
+    def _sender_loop(self):
+        while True:
+            self._deliver(*self._outbox.get())
+
+    def _deliver(self, kind, bin_name, percent, text):
+        ok = self.send_text(text)
+        self._log(kind, bin_name, percent, ok)
+
+    def _log(self, kind, bin_name, percent, ok):
+        try:
+            new = not os.path.exists(self.log_file)
+            with open(self.log_file, "a", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["time", "kind", "bin", "percent", "delivered"])
+                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.clock())),
+                            kind, bin_name, percent, int(ok)])
+        except OSError:
+            pass
+
+    def _api(self, method, params, timeout=15):
+        """Call the Telegram Bot API. Returns the decoded JSON or None. The URL holds the
+        token, so it is never printed."""
+        url = f"{self.api_base}/bot{self.token}/{method}"
+        data = urllib.parse.urlencode(params).encode("utf-8")
+        try:
+            with urllib.request.urlopen(url, data=data, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    def send_text(self, text, chat_id=None):
+        reply = self._api("sendMessage", {"chat_id": chat_id or self.chat_id, "text": text})
+        ok = bool(reply and reply.get("ok"))
+        if not ok:
+            print("Could not send the Telegram message. Check the internet, the bot token "
+                  "and that the bot is in the group.")
+        return ok
+
+    # ---------------------------------------------------------- listening
+    def handle_update(self, upd):
+        msg = upd.get("message") or {}
+        text = (msg.get("text") or "").strip()
+        chat = (msg.get("chat") or {}).get("id")
+        if not text.startswith("/") or chat is None:
+            return
+        command = text.split()[0].split("@")[0].lower()
+        if command == "/id":                       # helps with setup, reveals nothing secret
+            self.send_text(f"This chat's id is {chat}", chat_id=chat)
+            return
+        if str(chat) != self.chat_id:              # everything else: workers' group only
+            return
+        if command == "/status":
+            self.send_text(self.status_text(), chat_id=chat)
+        elif command in ("/start", "/help"):
+            self.send_text("EchoBin bot. I post here when a bin is full or emptied.\n"
+                           "/status shows how full every bin is.", chat_id=chat)
+
+    def poll_once(self, wait=25):
+        params = {"timeout": wait}
+        if self._offset is not None:
+            params["offset"] = self._offset
+        reply = self._api("getUpdates", params, timeout=wait + 10)
+        if not reply or not reply.get("ok"):
+            return False
+        for upd in reply.get("result", []):
+            self._offset = upd["update_id"] + 1
+            self.handle_update(upd)
+        return True
+
+    def _listen_loop(self):
+        while True:
+            if not self.poll_once():
+                time.sleep(5)
+
+
+# --------------------------------------------------------------- helper CLI
+def _cli(argv):
+    n = WorkerNotifier.from_env()
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "find-chat":
+        if not n.token:
+            print("Set ECHOBIN_TELEGRAM_BOT_TOKEN first.")
+            return 1
+        reply = n._api("getUpdates", {"timeout": 0})
+        if not reply or not reply.get("ok"):
+            print("Telegram refused or could not be reached. Most often the token is mistyped: "
+                  "copy it again from BotFather and set it with no quotes or spaces.")
+            return 1
+        seen = {}
+        for upd in reply.get("result", []):
+            chat = (upd.get("message") or upd.get("my_chat_member") or {}).get("chat")
+            if chat:
+                seen[chat["id"]] = chat.get("title") or chat.get("first_name") or "private chat"
+        if not seen:
+            print("No chats yet. Add the bot to the group, send a message in the group "
+                  "(for example /id), then run this again.")
+            return 1
+        for cid, name in seen.items():
+            print(f"{cid}    {name}")
+        print("Use the number of the workers' group as ECHOBIN_TELEGRAM_CHAT_ID.")
+        return 0
+    if cmd == "test":
+        if not n.enabled:
+            print("Set ECHOBIN_TELEGRAM_BOT_TOKEN and ECHOBIN_TELEGRAM_CHAT_ID first.")
+            return 1
+        ok = n.send_text("✅ EchoBin test message. Worker alerts are working.")
+        print("Sent." if ok else "Failed.")
+        return 0 if ok else 1
+    print("Usage: python echobin_telegram.py find-chat | test")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv))
