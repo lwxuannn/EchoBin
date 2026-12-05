@@ -8,7 +8,9 @@ What the workers get in their Telegram group:
     FULL      a bin reached 80%: "please empty it"
     REMINDER  the bin is still full after REMIND_MINUTES (default 30), repeated until emptied
     EMPTIED   the bin dropped below 30%: "thank you"
-and anyone in the group can type /status to see how full every bin is right now.
+FULL and REMINDER messages have an "I'm on it" button. When a worker presses it, the group
+sees who is emptying the bin and reminders for that bin pause for 60 minutes.
+Anyone in the group can also type /status to see how full every bin is right now.
 
 Setup (once):
     1. Telegram -> chat with @BotFather -> /newbot -> copy the token.
@@ -38,19 +40,22 @@ EMPTIED_PERCENT = 30       # below this a full bin counts as emptied (gap avoids
 STALE_SECONDS = 180        # a bin with no reading for this long is shown as "no data"
 BIN_ORDER = ["glass", "metal", "plastic", "paper", "reject"]
 ALERT_LOG = "telegram_alerts.csv"
+LOG_HEADER = ["time", "kind", "bin", "percent", "delivered", "by"]
+ACK_MINUTES = 60           # reminders pause this long after a worker presses "I'm on it"
 
 
 class WorkerNotifier:
     def __init__(self, token=None, chat_id=None, location="", remind_minutes=30,
-                 log_file=ALERT_LOG, api_base=API_BASE, clock=time.time):
+                 log_file=ALERT_LOG, api_base=API_BASE, clock=time.time, ack_minutes=ACK_MINUTES):
         self.token = token
         self.chat_id = str(chat_id) if chat_id else None
         self.location = location
         self.remind_seconds = max(1, float(remind_minutes)) * 60
+        self.ack_seconds = max(0, float(ack_minutes)) * 60
         self.log_file = log_file
         self.api_base = api_base
         self.clock = clock
-        self.state = {}                    # bin -> {"full_since", "last_sent", "reminders"}
+        self.state = {}                    # bin -> {"full_since", "last_sent", "reminders", ...}
         self.levels = {}                   # bin -> (percent, time of reading)
         self._lock = threading.Lock()
         self._outbox = queue.Queue()
@@ -103,19 +108,21 @@ class WorkerNotifier:
             st = self.state.get(bin_name)
             if percent >= FULL_PERCENT:
                 if st is None:
-                    self.state[bin_name] = {"full_since": now, "last_sent": now, "reminders": 0}
-                    self._queue("FULL", bin_name, percent, self._full_text(bin_name, percent))
-                elif now - st["last_sent"] >= self.remind_seconds:
+                    self.state[bin_name] = {"full_since": now, "last_sent": now, "reminders": 0,
+                                            "ack_until": 0, "claimed_by": None, "message_id": None}
+                    self._queue("FULL", bin_name, percent, self._full_text(bin_name, percent), True)
+                elif now - st["last_sent"] >= self.remind_seconds and now >= st["ack_until"]:
                     st["last_sent"] = now
                     st["reminders"] += 1
                     minutes = int((now - st["full_since"]) // 60)
                     self._queue("REMINDER", bin_name, percent,
-                                self._reminder_text(bin_name, percent, minutes))
+                                self._reminder_text(bin_name, percent, minutes), True)
             elif st is not None and percent <= EMPTIED_PERCENT:
                 del self.state[bin_name]
+                who = f" by {st['claimed_by']}" if st["claimed_by"] else ""
                 self._queue("EMPTIED", bin_name, percent,
-                            f"✅ EchoBin: the {bin_name.upper()} bin was emptied "
-                            f"(now {percent}%). Thank you!")
+                            f"✅ EchoBin: the {bin_name.upper()} bin was emptied{who} "
+                            f"(now {percent}%). Thank you!", False, st["claimed_by"] or "")
 
     # ------------------------------------------------------ message text
     def _where(self):
@@ -149,8 +156,8 @@ class WorkerNotifier:
         return "\n".join(lines)
 
     # ------------------------------------------------------------ sending
-    def _queue(self, kind, bin_name, percent, text):
-        self._outbox.put((kind, bin_name, percent, text))
+    def _queue(self, kind, bin_name, percent, text, button=False, by=""):
+        self._outbox.put((kind, bin_name, percent, text, button, by))
 
     def flush(self):
         """Send everything waiting, in this thread. Used by the tests."""
@@ -165,21 +172,46 @@ class WorkerNotifier:
         while True:
             self._deliver(*self._outbox.get())
 
-    def _deliver(self, kind, bin_name, percent, text):
-        ok = self.send_text(text)
-        self._log(kind, bin_name, percent, ok)
+    def _deliver(self, kind, bin_name, percent, text, button=False, by=""):
+        buttons = None
+        if button:
+            buttons = {"inline_keyboard": [[{"text": "✅ I'm on it",
+                                             "callback_data": f"ack:{bin_name}"}]]}
+        reply = self._send(text, buttons=buttons)
+        ok = bool(reply and reply.get("ok"))
+        if button and ok:
+            with self._lock:
+                st = self.state.get(bin_name)
+                old = st["message_id"] if st else None
+                if st:
+                    st["message_id"] = (reply.get("result") or {}).get("message_id")
+            if old and kind == "REMINDER":          # one live button per bin
+                self._remove_button(old)
+        self._log(kind, bin_name, percent, ok, by)
 
-    def _log(self, kind, bin_name, percent, ok):
+    def _log(self, kind, bin_name, percent, ok, by=""):
         try:
+            self._upgrade_log()
             new = not os.path.exists(self.log_file)
             with open(self.log_file, "a", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 if new:
-                    w.writerow(["time", "kind", "bin", "percent", "delivered"])
+                    w.writerow(LOG_HEADER)
                 w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.clock())),
-                            kind, bin_name, percent, int(ok)])
+                            kind, bin_name, percent, int(ok), by])
         except OSError:
             pass
+
+    def _upgrade_log(self):
+        """The first version of the log had no "by" column. Add it so old files still load."""
+        if not os.path.exists(self.log_file):
+            return
+        with open(self.log_file, newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        if rows and rows[0] == LOG_HEADER[:5]:
+            rows = [LOG_HEADER] + [r + [""] for r in rows[1:]]
+            with open(self.log_file, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerows(rows)
 
     def _api(self, method, params, timeout=15):
         """Call the Telegram Bot API. Returns the decoded JSON or None. The URL holds the
@@ -192,16 +224,61 @@ class WorkerNotifier:
         except Exception:
             return None
 
-    def send_text(self, text, chat_id=None):
-        reply = self._api("sendMessage", {"chat_id": chat_id or self.chat_id, "text": text})
-        ok = bool(reply and reply.get("ok"))
-        if not ok:
+    def _send(self, text, chat_id=None, buttons=None):
+        params = {"chat_id": chat_id or self.chat_id, "text": text}
+        if buttons:
+            params["reply_markup"] = json.dumps(buttons)
+        reply = self._api("sendMessage", params)
+        if not (reply and reply.get("ok")):
             print("Could not send the Telegram message. Check the internet, the bot token "
                   "and that the bot is in the group.")
-        return ok
+        return reply
+
+    def send_text(self, text, chat_id=None):
+        reply = self._send(text, chat_id)
+        return bool(reply and reply.get("ok"))
+
+    def _remove_button(self, message_id, chat_id=None):
+        self._api("editMessageReplyMarkup",
+                  {"chat_id": chat_id or self.chat_id, "message_id": message_id,
+                   "reply_markup": json.dumps({"inline_keyboard": []})})
 
     # ---------------------------------------------------------- listening
+    def handle_callback(self, cb):
+        """A worker pressed "I'm on it"."""
+        msg = cb.get("message") or {}
+        chat = (msg.get("chat") or {}).get("id")
+        data = cb.get("data") or ""
+        answer = lambda text: self._api("answerCallbackQuery", {
+            "callback_query_id": cb.get("id"), "text": text})
+        if str(chat) != self.chat_id or not data.startswith("ack:"):
+            return
+        bin_name = data[4:]
+        user = cb.get("from") or {}
+        name = user.get("first_name") or user.get("username") or "A worker"
+        with self._lock:
+            st = self.state.get(bin_name)
+            if st is None:
+                reply, claim = "That bin is already emptied. Thank you!", False
+            elif st["claimed_by"]:
+                reply, claim = f"{st['claimed_by']} is already on it.", False
+            else:
+                st["claimed_by"] = name
+                st["ack_until"] = self.clock() + self.ack_seconds
+                st["last_sent"] = self.clock()
+                reply, claim = "Thanks! Reminders for this bin are paused.", True
+            percent = self.levels.get(bin_name, (0, 0))[0]
+        answer(reply)
+        if claim:
+            if msg.get("message_id"):
+                self._remove_button(msg["message_id"], chat)
+            self.send_text(f"👷 {name} is emptying the {bin_name.upper()} bin.", chat_id=chat)
+            self._log("ACK", bin_name, percent, True, name)
+
     def handle_update(self, upd):
+        if upd.get("callback_query"):
+            self.handle_callback(upd["callback_query"])
+            return
         msg = upd.get("message") or {}
         text = (msg.get("text") or "").strip()
         chat = (msg.get("chat") or {}).get("id")

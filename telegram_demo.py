@@ -13,6 +13,7 @@ Timeline (about 2 minutes, press Ctrl+C to stop early):
     0 - 25 s    glass fills from 40% to 90%        -> FULL message when it passes 80%
     25 - 85 s   nobody empties it                  -> REMINDER every 30 s
     85 s        "a worker empties the bin"         -> EMPTIED message
+    any time    press "I'm on it" under a message: the group sees your name and the reminders pause
     then        stays up for 5 more minutes so you can type /status in the group
 
 Options:  --remind-seconds 30   how often the reminder repeats (the real default is 30 min)

@@ -73,7 +73,10 @@ It pretends the glass bin fills up. The group receives:
 2. ⏰ a reminder every 30 seconds while nobody empties it
 3. ✅ an "emptied" message
 
-While it runs, type `/status` in the group. The bot replies with the bin levels.
+While it runs:
+
+- Press **✅ I'm on it** under a full alert or reminder. The group sees "👷 your name is emptying the GLASS bin", the button disappears and reminders for that bin pause for 60 minutes. The final message then says who emptied it.
+- Type `/status` in the group. The bot replies with the bin levels.
 
 ## Later: with the real hardware
 
@@ -88,7 +91,11 @@ set ECHOBIN_LOCATION=Block A, ground floor bin room
 set ECHOBIN_REMIND_MINUTES=30
 ```
 
-The bot also writes every message it sends to `telegram_alerts.csv` (time, kind, bin, percent, delivered).
+The bot also writes every message it sends to `telegram_alerts.csv` (time, kind, bin, percent, delivered, by).
+
+## Alerts page on the dashboard
+
+Put `dashboard/alert_stats.py` and `dashboard/pages/Alerts.py` in the repo (same folders). Start the dashboard as usual, sign in on the main page, then open **Alerts** in the sidebar. It shows how many alerts were sent, which bins are still waiting, who responded, and the average minutes from "full" to "emptied". Run the dashboard from the same folder where `telegram_alerts.csv` is written (or set `ECHOBIN_DATA_DIR`).
 
 ## Something went wrong?
 
